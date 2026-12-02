@@ -30,7 +30,7 @@
   "scripts": {
     "start": "bun run src/cli.tsx",
     "dev": "bun --watch run src/cli.tsx",
-    "build": "bun build src/cli.tsx --compile --outfile dist/df-viz",
+    "build": "bun build src/cli.tsx --compile --define 'process.env.OPENTUI_LIBC=\"glibc\"' --outfile dist/df-viz",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
