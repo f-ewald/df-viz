@@ -1,0 +1,47 @@
+{
+  "name": "df-viz",
+  "version": "0.1.0",
+  "description": "Interactive terminal disk usage visualizer (df -h + treemap + list) built with OpenTUI",
+  "license": "MIT",
+  "author": "f-ewald",
+  "homepage": "https://github.com/f-ewald/df-viz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/f-ewald/df-viz.git"
+  },
+  "bugs": {
+    "url": "https://github.com/f-ewald/df-viz/issues"
+  },
+  "keywords": [
+    "cli",
+    "tui",
+    "opentui",
+    "df",
+    "du",
+    "disk-usage",
+    "treemap",
+    "bun",
+    "homebrew"
+  ],
+  "type": "module",
+  "bin": {
+    "df-viz": "./src/cli.tsx"
+  },
+  "scripts": {
+    "start": "bun run src/cli.tsx",
+    "dev": "bun --watch run src/cli.tsx",
+    "build": "bun build src/cli.tsx --compile --outfile dist/df-viz",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opentui/core": "^0.9.12",
+    "@opentui/react": "^0.9.12",
+    "react": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/react": "^19.2.0",
+    "typescript": "^5.8.0"
+  }
+}

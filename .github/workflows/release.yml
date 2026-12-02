@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BUN_VERSION: "1.4.5"
+  HOMEBREW_TAP_REPO: "f-ewald/homebrew-tap"
+
+jobs:
+  verify:
+    name: Verify tag & tests
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          PKG_VERSION="$(bun -e 'import p from "./package.json" with { type: "json" }; console.log(p.version)')"
+          if [[ "$VERSION" != "$PKG_VERSION" ]]; then
+            echo "Tag version ($VERSION) does not match package.json version ($PKG_VERSION)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck and test
+        run: |
+          bun run typecheck
+          bun test
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Compile standalone binary
+        run: bun run build
+
+      - name: Smoke test binary
+        run: ./dist/df-viz --version
+
+      - name: Package release archive
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p release-staging release-artifacts
+          cp dist/df-viz LICENSE README.md release-staging/
+          chmod +x release-staging/df-viz
+          ARCHIVE="df-viz-${TAG}-${TARGET}.tar.gz"
+          tar -czf "release-artifacts/${ARCHIVE}" -C release-staging df-viz LICENSE README.md
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: df-viz-${{ matrix.target }}
+          path: release-artifacts/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release & Homebrew Formula
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Download build archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: df-viz-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and Homebrew formula
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          (cd release-assets && sha256sum df-viz-*.tar.gz | sort -k2) > release-assets/checksums.txt
+          cat release-assets/checksums.txt
+          bun run scripts/generate-homebrew-formula.ts \
+            --version "$TAG" \
+            --repo "$REPO" \
+            --checksums release-assets/checksums.txt \
+            --out release-assets/df-viz.rb
+          cat release-assets/df-viz.rb
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "df-viz ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew tap formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ env.HOMEBREW_TAP_REPO }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping automatic push to ${TAP_REPO}. Formula is attached to the GitHub Release."
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp release-assets/df-viz.rb tap-repo/Formula/df-viz.rb
+
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet Formula/df-viz.rb && [[ -n "$(git ls-files Formula/df-viz.rb)" ]]; then
+            echo "Homebrew formula already up to date for ${TAG}"
+            exit 0
+          fi
+
+          git add Formula/df-viz.rb
+          git commit -m "df-viz ${VERSION}"
+          git push origin HEAD
