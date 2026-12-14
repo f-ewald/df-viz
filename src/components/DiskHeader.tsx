@@ -1,7 +1,7 @@
 import { TextAttributes } from "@opentui/core";
 import { formatBytes, renderBar, truncateEnd, truncateMiddle } from "../format.js";
 import { getUsageColor, UI_COLORS } from "../theme.js";
-import type { DiskInfo, SortField, ViewMode } from "../types.js";
+import type { DiskInfo, SizeMode, SortField, ViewMode } from "../types.js";
 
 export interface DiskHeaderProps {
   currentPath: string;
@@ -9,6 +9,7 @@ export interface DiskHeaderProps {
   folderSize: number;
   itemCount: number;
   viewMode: ViewMode;
+  sizeMode: SizeMode;
   sortBy: SortField;
   showHidden: boolean;
   oneFileSystem: boolean;
@@ -27,6 +28,7 @@ export function DiskHeader({
   folderSize,
   itemCount,
   viewMode,
+  sizeMode,
   sortBy,
   showHidden,
   oneFileSystem,
@@ -36,6 +38,9 @@ export function DiskHeader({
 }: DiskHeaderProps) {
   const innerWidth = Math.max(30, width - 4);
   const badges: string[] = [];
+  if (sizeMode === "logical") {
+    badges.push("logical");
+  }
   if (sortBy !== "size") {
     badges.push(`sort:${sortBy}`);
   }

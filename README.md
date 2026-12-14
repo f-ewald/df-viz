@@ -8,7 +8,8 @@ Interactive terminal disk usage visualizer built with [OpenTUI](https://github.c
 - **Squarified Treemap & List views** — Switch seamlessly with `Tab`, `v`, `1`, or `2`.
 - **Instant session & subtree caching** — Scanning a folder caches every nested subdirectory in memory so both drilling down and going back up are instant (`r` forces a fresh scan).
 - **Cute ASCII loader** — Fixed-size animated kitty popup with live directory, item, and byte telemetry while scanning.
-- **Quick actions** — Live name filter (`/`), sort cycling (`s`), dotfiles toggle (`.`), copy path (`y`), open/reveal in Finder or file manager (`o`), and Trash with confirmation (`d`).
+- **Actual disk usage by default** — Displays allocated on-disk blocks (`st_blocks * 512`) so sparse, compressed, and small files reflect real consumption; press `a` anytime (or pass `-a` / `--apparent-size` / `--logical`) to switch instantly to logical file sizes without rescanning.
+- **Quick actions** — Live name filter (`/`), sort cycling (`s`), size mode toggle (`a`), dotfiles toggle (`.`), copy path (`y`), open/reveal in Finder or file manager (`o`), and Trash with confirmation (`d`).
 - **Same-filesystem guard** — Pass `-x` / `--one-file-system` to stay on the current mount point.
 
 ## Installation
@@ -49,6 +50,8 @@ df-viz [path] [options]
 Options:
 - `-t, --treemap` — Start in treemap view (default)
 - `-l, --list` — Start in list-by-size view
+- `-a, --apparent-size` / `--logical` — Show logical (apparent) file size instead of actual disk usage
+- `--actual` — Show actual disk usage (default)
 - `-x, --one-file-system` — Stay on the same filesystem (skip other mounts)
 - `-h, --help` — Show help
 - `-v, --version` — Show version
@@ -63,6 +66,7 @@ Options:
 | `Tab` / `v` / `1` / `2` | Switch between Treemap and List views |
 | `/` | Filter entries by name (`Enter` apply, `Esc` clear) |
 | `s` | Cycle sort order (`size` -> `name` -> `items`) |
+| `a` | Toggle between actual disk usage (default) and logical (apparent) file size |
 | `.` | Toggle hidden files (dotfiles) |
 | `y` | Copy selected path to clipboard |
 | `o` | Open folder / reveal file in Finder or file manager |

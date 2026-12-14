@@ -443,4 +443,95 @@ describe("df-viz OpenTUI App", () => {
       await setup.dispose();
     }
   });
+
+  test("defaults to actual disk usage and toggles instantly to logical size via 'a' without rescanning", async () => {
+    const scanResult: ScanResult = {
+      path: "/vm",
+      totalSize: 100 * 1024,
+      totalLogicalSize: 10 * 1024 * 1024 + 50 * 1024,
+      totalItems: 2,
+      errorCount: 0,
+      durationMs: 4,
+      entries: [
+        {
+          name: "dense.bin",
+          path: "/vm/dense.bin",
+          size: 100 * 1024,
+          logicalSize: 50 * 1024,
+          isDirectory: false,
+          itemCount: 1,
+          errorCount: 0,
+        },
+        {
+          name: "sparse.img",
+          path: "/vm/sparse.img",
+          size: 0,
+          logicalSize: 10 * 1024 * 1024,
+          isDirectory: false,
+          itemCount: 1,
+          errorCount: 0,
+        },
+      ],
+    };
+
+    let scanCount = 0;
+    const setup = await testRender(
+      <App
+        initialPath="/vm"
+        initialView="list"
+        scanDir={async () => {
+          scanCount++;
+          return scanResult;
+        }}
+        fetchDiskInfo={async () => MOCK_DISK}
+      />,
+      { width: 110, height: 24 },
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await setup.renderOnce();
+      const actualFrame = setup.captureCharFrame();
+      expect(actualFrame).toContain("Disk");
+      expect(actualFrame).not.toContain("[logical]");
+      expect(actualFrame).toContain("100K (2 items)");
+      expect(actualFrame).toContain("logical: 50.0K");
+      expect(actualFrame.indexOf("dense.bin")).toBeLessThan(actualFrame.indexOf("sparse.img"));
+
+      // Press 'a' to switch to logical (apparent) size without rescanning.
+      await act(async () => {
+        setup.mockInput.pressKey("a");
+      });
+      await setup.renderOnce();
+      const logicalFrame = setup.captureCharFrame();
+      expect(logicalFrame).toContain("[logical]");
+      expect(logicalFrame).toContain("Logical");
+      expect(logicalFrame).toContain("10.0M (2 items)");
+      expect(logicalFrame.indexOf("sparse.img")).toBeLessThan(logicalFrame.indexOf("dense.bin"));
+      expect(scanCount).toBe(1);
+
+      // Move cursor to clear the status message and verify the counterpart disk size appears.
+      await act(async () => {
+        setup.mockInput.pressArrow("down");
+        setup.mockInput.pressArrow("up");
+      });
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain("disk: 0B");
+
+      // Press 'a' again to return to actual disk usage.
+      await act(async () => {
+        setup.mockInput.pressKey("a");
+      });
+      await setup.renderOnce();
+      const backToActualFrame = setup.captureCharFrame();
+      expect(backToActualFrame).not.toContain("[logical]");
+      expect(backToActualFrame).toContain("Disk");
+      expect(backToActualFrame).toContain("100K (2 items)");
+      expect(scanCount).toBe(1);
+    } finally {
+      await setup.dispose();
+    }
+  });
 });

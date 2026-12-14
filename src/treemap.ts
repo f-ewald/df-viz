@@ -1,4 +1,5 @@
-import type { Direction, DirectoryEntry, TreemapItem, TreemapRect } from "./types.js";
+import { getEntrySize } from "./entries.js";
+import type { Direction, DirectoryEntry, SizeMode, TreemapItem, TreemapRect } from "./types.js";
 
 /** Terminal cells are roughly twice as tall as they are wide. */
 const CHAR_ASPECT_RATIO = 2.0;
@@ -21,12 +22,13 @@ function buildTreemapItems(
   entries: DirectoryEntry[],
   width: number,
   height: number,
+  sizeMode: SizeMode,
 ): WeightedItem[] {
   if (entries.length === 0) {
     return [];
   }
 
-  const totalBytes = entries.reduce((sum, e) => sum + Math.max(0, e.size), 0);
+  const totalBytes = entries.reduce((sum, e) => sum + Math.max(0, getEntrySize(e, sizeMode)), 0);
   const totalArea = width * height;
   const maxReadableTiles = Math.max(4, Math.min(28, Math.floor(totalArea / MIN_TILE_CELL_AREA)));
 
@@ -55,27 +57,28 @@ function buildTreemapItems(
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
-    const estimatedArea = (entry.size / totalBytes) * totalArea;
+    const entrySize = getEntrySize(entry, sizeMode);
+    const estimatedArea = (entrySize / totalBytes) * totalArea;
     const isTiny = estimatedArea < MIN_TILE_CELL_AREA || kept.length >= maxReadableTiles - 1;
 
     if (isTiny && i < entries.length - 1) {
       if (firstOtherIndex === -1) {
         firstOtherIndex = i;
       }
-      otherBytes += entry.size;
+      otherBytes += entrySize;
       otherCount++;
       otherItems += entry.itemCount;
       continue;
     }
 
     if (isTiny && otherCount > 0) {
-      otherBytes += entry.size;
+      otherBytes += entrySize;
       otherCount++;
       otherItems += entry.itemCount;
       continue;
     }
 
-    if (entry.size <= 0) {
+    if (entrySize <= 0) {
       if (firstOtherIndex === -1) {
         firstOtherIndex = i;
       }
@@ -88,13 +91,13 @@ function buildTreemapItems(
       item: {
         id: entry.path,
         name: entry.name,
-        size: entry.size,
+        size: entrySize,
         isDirectory: entry.isDirectory,
         entryIndex: i,
         itemCount: entry.itemCount,
         path: entry.path,
       },
-      weight: entry.size,
+      weight: entrySize,
       colorIndex: i,
     });
   }
@@ -233,6 +236,7 @@ export function computeTreemapLayout(
   entries: DirectoryEntry[],
   width: number,
   height: number,
+  sizeMode: SizeMode = "actual",
 ): TreemapRect[] {
   const cols = Math.floor(width);
   const rows = Math.floor(height);
@@ -240,7 +244,7 @@ export function computeTreemapLayout(
     return [];
   }
 
-  const items = buildTreemapItems(entries, cols, rows);
+  const items = buildTreemapItems(entries, cols, rows, sizeMode);
   if (items.length === 0) {
     return [];
   }

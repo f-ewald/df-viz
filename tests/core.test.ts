@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseChecksums, renderHomebrewFormula } from "../scripts/generate-homebrew-formula.js";
 import { parseCliArgs } from "../src/cli.js";
 import { filterAndSortEntries, nextSortField, removeEntryFromCache } from "../src/entries.js";
 import { formatBytes, formatPercent, renderBar, truncateEnd, truncateMiddle } from "../src/format.js";
-import { parseDfOutput, scanDirectory } from "../src/fs-stats.js";
+import { getAllocatedBytes, parseDfOutput, scanDirectory } from "../src/fs-stats.js";
 import { computeTreemapLayout, findSpatialNeighbor } from "../src/treemap.js";
 import type { DirectoryEntry, ScanResult } from "../src/types.js";
 
@@ -80,7 +80,14 @@ describe("scanDirectory", () => {
     }
   });
 
-  test("computes recursive folder sizes sorted descending and does not follow symlinks", async () => {
+  test("getAllocatedBytes uses 512-byte blocks when available and falls back to logical size", () => {
+    expect(getAllocatedBytes({ size: 1, blocks: 8 })).toBe(4096);
+    expect(getAllocatedBytes({ size: 10_000_000, blocks: 0 })).toBe(0);
+    expect(getAllocatedBytes({ size: 1234 })).toBe(1234);
+    expect(getAllocatedBytes({ size: 1234, blocks: Number.NaN })).toBe(1234);
+  });
+
+  test("computes recursive actual disk usage and logical sizes without following symlinks", async () => {
     const root = await mkdtemp(join(tmpdir(), "df-viz-test-"));
     createdDirs.push(root);
 
@@ -90,11 +97,28 @@ describe("scanDirectory", () => {
     await mkdir(nestedDir, { recursive: true });
     await mkdir(smallDir, { recursive: true });
 
-    await writeFile(join(bigDir, "a.bin"), Buffer.alloc(4000));
-    await writeFile(join(nestedDir, "b.bin"), Buffer.alloc(3000));
-    await writeFile(join(smallDir, "c.bin"), Buffer.alloc(500));
-    await writeFile(join(root, "root-file.txt"), Buffer.alloc(2000));
-    await symlink(bigDir, join(smallDir, "loop-link"));
+    const fileA = join(bigDir, "a.bin");
+    const fileB = join(nestedDir, "b.bin");
+    const fileC = join(smallDir, "c.bin");
+    const rootFile = join(root, "root-file.txt");
+    const loopLink = join(smallDir, "loop-link");
+
+    await writeFile(fileA, Buffer.alloc(16_000));
+    await writeFile(fileB, Buffer.alloc(10_000));
+    await writeFile(fileC, Buffer.alloc(500));
+    await writeFile(rootFile, Buffer.alloc(10_000));
+    await symlink(bigDir, loopLink);
+
+    const [statA, statB, statC, statRoot, statLink] = await Promise.all([
+      lstat(fileA),
+      lstat(fileB),
+      lstat(fileC),
+      lstat(rootFile),
+      lstat(loopLink),
+    ]);
+    const expectedBigActual = getAllocatedBytes(statA) + getAllocatedBytes(statB);
+    const expectedRootActual = getAllocatedBytes(statRoot);
+    const expectedSmallActual = getAllocatedBytes(statC) + getAllocatedBytes(statLink);
 
     const progressUpdates: number[] = [];
     const result = await scanDirectory(root, {
@@ -104,17 +128,44 @@ describe("scanDirectory", () => {
 
     expect(progressUpdates.length).toBeGreaterThan(0);
     expect(result.entries.map((e) => e.name)).toEqual(["big-dir", "root-file.txt", "small-dir"]);
-    expect(result.entries[0].size).toBe(7000);
+    expect(result.entries[0].size).toBe(expectedBigActual);
+    expect(result.entries[0].logicalSize).toBe(26_000);
     expect(result.entries[0].isDirectory).toBe(true);
-    expect(result.entries[1].size).toBe(2000);
+    expect(result.entries[1].size).toBe(expectedRootActual);
+    expect(result.entries[1].logicalSize).toBe(10_000);
     expect(result.entries[1].isDirectory).toBe(false);
-    expect(result.entries[2].size).toBeGreaterThanOrEqual(500);
-    expect(result.entries[2].size).toBeLessThan(2000);
+    expect(result.entries[2].size).toBe(expectedSmallActual);
+    expect(result.entries[2].logicalSize).toBe(500 + statLink.size);
 
-    // Subtrees are cached for every nested subdirectory so drill-down needs no rescan.
+    // Subtrees are cached with both actual and logical totals for every nested subdirectory.
     expect(result.subtrees?.get(bigDir)?.entries.map((e) => e.name)).toEqual(["a.bin", "nested"]);
-    expect(result.subtrees?.get(nestedDir)?.totalSize).toBe(3000);
+    expect(result.subtrees?.get(nestedDir)?.totalSize).toBe(getAllocatedBytes(statB));
+    expect(result.subtrees?.get(nestedDir)?.totalLogicalSize).toBe(10_000);
     expect(result.subtrees?.get(smallDir)?.entries.map((e) => e.name)).toContain("c.bin");
+  });
+
+  test("distinguishes actual disk usage from logical size for sparse files", async () => {
+    const root = await mkdtemp(join(tmpdir(), "df-viz-sparse-"));
+    createdDirs.push(root);
+
+    const sparseFile = join(root, "sparse.img");
+    await writeFile(sparseFile, "");
+    await truncate(sparseFile, 10 * 1024 * 1024);
+
+    const denseFile = join(root, "dense.bin");
+    await writeFile(denseFile, Buffer.alloc(16 * 1024, 1));
+
+    const [sparseStat, denseStat] = await Promise.all([lstat(sparseFile), lstat(denseFile)]);
+    const result = await scanDirectory(root);
+
+    const sparseEntry = result.entries.find((e) => e.name === "sparse.img")!;
+    const denseEntry = result.entries.find((e) => e.name === "dense.bin")!;
+
+    expect(sparseEntry.logicalSize).toBe(10 * 1024 * 1024);
+    expect(sparseEntry.size).toBe(getAllocatedBytes(sparseStat));
+    expect(sparseEntry.size).toBeLessThan(sparseEntry.logicalSize!);
+    expect(denseEntry.size).toBe(getAllocatedBytes(denseStat));
+    expect(result.entries[0].name).toBe("dense.bin");
   });
 
   test("supports oneFileSystem option on local directory tree", async () => {
@@ -122,11 +173,14 @@ describe("scanDirectory", () => {
     createdDirs.push(root);
     const sub = join(root, "sub");
     await mkdir(sub);
-    await writeFile(join(sub, "file.txt"), Buffer.alloc(128));
+    const filePath = join(sub, "file.txt");
+    await writeFile(filePath, Buffer.alloc(128));
+    const fileStat = await lstat(filePath);
 
     const result = await scanDirectory(root, { oneFileSystem: true });
     expect(result.entries.map((e) => e.name)).toEqual(["sub"]);
-    expect(result.entries[0].size).toBe(128);
+    expect(result.entries[0].size).toBe(getAllocatedBytes(fileStat));
+    expect(result.entries[0].logicalSize).toBe(128);
   });
 
   test("aborts cleanly when signal is already aborted", async () => {
@@ -250,11 +304,56 @@ describe("entries filter, sort, cache mutation, and CLI args", () => {
     ).toEqual([".git", "zeta", "alpha.txt"]);
   });
 
-  test("removeEntryFromCache removes subtree and updates ancestor totals", () => {
+  test("sorts and lays out treemap according to selected sizeMode", () => {
+    const sparseEntries: DirectoryEntry[] = [
+      {
+        name: "dense.bin",
+        path: "/root/dense.bin",
+        size: 8192,
+        logicalSize: 5000,
+        isDirectory: false,
+        itemCount: 1,
+        errorCount: 0,
+      },
+      {
+        name: "sparse.img",
+        path: "/root/sparse.img",
+        size: 0,
+        logicalSize: 50_000,
+        isDirectory: false,
+        itemCount: 1,
+        errorCount: 0,
+      },
+    ];
+
+    expect(
+      filterAndSortEntries(sparseEntries, {
+        filterQuery: "",
+        showHidden: true,
+        sortBy: "size",
+        sizeMode: "actual",
+      }).map((e) => e.name),
+    ).toEqual(["dense.bin", "sparse.img"]);
+
+    const logicalSorted = filterAndSortEntries(sparseEntries, {
+      filterQuery: "",
+      showHidden: true,
+      sortBy: "size",
+      sizeMode: "logical",
+    });
+    expect(logicalSorted.map((e) => e.name)).toEqual(["sparse.img", "dense.bin"]);
+
+    const logicalRects = computeTreemapLayout(logicalSorted, 80, 20, "logical");
+    expect(logicalRects[0].item.name).toBe("sparse.img");
+    expect(logicalRects[0].item.size).toBe(50_000);
+  });
+
+  test("removeEntryFromCache removes subtree and updates both actual and logical ancestor totals", () => {
     const childFile: DirectoryEntry = {
       name: "huge.bin",
       path: "/root/sub/huge.bin",
       size: 600,
+      logicalSize: 5000,
       isDirectory: false,
       itemCount: 1,
       errorCount: 0,
@@ -265,12 +364,29 @@ describe("entries filter, sort, cache mutation, and CLI args", () => {
         {
           path: "/root",
           totalSize: 1000,
+          totalLogicalSize: 5400,
           totalItems: 3,
           errorCount: 0,
           durationMs: 1,
           entries: [
-            { name: "sub", path: "/root/sub", size: 700, isDirectory: true, itemCount: 2, errorCount: 0 },
-            { name: "keep.txt", path: "/root/keep.txt", size: 300, isDirectory: false, itemCount: 1, errorCount: 0 },
+            {
+              name: "sub",
+              path: "/root/sub",
+              size: 700,
+              logicalSize: 5100,
+              isDirectory: true,
+              itemCount: 2,
+              errorCount: 0,
+            },
+            {
+              name: "keep.txt",
+              path: "/root/keep.txt",
+              size: 300,
+              logicalSize: 300,
+              isDirectory: false,
+              itemCount: 1,
+              errorCount: 0,
+            },
           ],
         },
       ],
@@ -279,12 +395,21 @@ describe("entries filter, sort, cache mutation, and CLI args", () => {
         {
           path: "/root/sub",
           totalSize: 700,
+          totalLogicalSize: 5100,
           totalItems: 2,
           errorCount: 0,
           durationMs: 1,
           entries: [
             childFile,
-            { name: "tiny.txt", path: "/root/sub/tiny.txt", size: 100, isDirectory: false, itemCount: 1, errorCount: 0 },
+            {
+              name: "tiny.txt",
+              path: "/root/sub/tiny.txt",
+              size: 100,
+              logicalSize: 100,
+              isDirectory: false,
+              itemCount: 1,
+              errorCount: 0,
+            },
           ],
         },
       ],
@@ -294,16 +419,25 @@ describe("entries filter, sort, cache mutation, and CLI args", () => {
 
     expect(cache.get("/root/sub")?.entries.map((e) => e.name)).toEqual(["tiny.txt"]);
     expect(cache.get("/root/sub")?.totalSize).toBe(100);
+    expect(cache.get("/root/sub")?.totalLogicalSize).toBe(100);
     expect(cache.get("/root")?.totalSize).toBe(400);
+    expect(cache.get("/root")?.totalLogicalSize).toBe(400);
     expect(cache.get("/root")?.entries[0].name).toBe("keep.txt");
     expect(cache.get("/root")?.entries[1].size).toBe(100);
+    expect(cache.get("/root")?.entries[1].logicalSize).toBe(100);
   });
 
-  test("parseCliArgs handles -x, -l, path, and rejects unknown options", () => {
+  test("parseCliArgs handles -x, -l, size mode flags, path, and rejects unknown options", () => {
     const parsed = parseCliArgs(["-l", "-x", "/tmp"]);
     expect(parsed.initialView).toBe("list");
+    expect(parsed.initialSizeMode).toBe("actual");
     expect(parsed.oneFileSystem).toBe(true);
     expect(parsed.targetPath).toBe("/tmp");
+
+    expect(parseCliArgs(["-a"]).initialSizeMode).toBe("logical");
+    expect(parseCliArgs(["--apparent-size"]).initialSizeMode).toBe("logical");
+    expect(parseCliArgs(["--logical"]).initialSizeMode).toBe("logical");
+    expect(parseCliArgs(["--logical", "--actual"]).initialSizeMode).toBe("actual");
     expect(() => parseCliArgs(["--unknown-flag"])).toThrow("Unknown option");
   });
 

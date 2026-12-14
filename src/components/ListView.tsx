@@ -1,7 +1,7 @@
 import { TextAttributes } from "@opentui/core";
 import { formatBytes, formatPercent, renderBar, truncateEnd } from "../format.js";
 import { UI_COLORS } from "../theme.js";
-import type { DirectoryEntry } from "../types.js";
+import type { DirectoryEntry, SizeMode } from "../types.js";
 
 export interface ListRowItem {
   kind: "parent" | "entry";
@@ -17,6 +17,7 @@ export interface ListViewProps {
   rows: ListRowItem[];
   selectedIndex: number;
   totalSize: number;
+  sizeMode?: SizeMode;
   width: number;
   height: number;
   onSelectIndex?: (index: number) => void;
@@ -29,6 +30,7 @@ export function ListView({
   rows,
   selectedIndex,
   totalSize,
+  sizeMode = "actual",
   width,
   height,
   onSelectIndex,
@@ -51,8 +53,9 @@ export function ListView({
   const fixedCols = 2 + 8 + 1 + barWidth + 1 + 6 + 2 + 8 + 2;
   const nameBudget = Math.max(10, innerWidth - fixedCols);
 
+  const sizeColHeader = sizeMode === "logical" ? "Logical" : "Disk";
   const headerLine =
-    `  ${"Size".padStart(8)} ${"Usage".padEnd(barWidth)} ${"Share".padStart(6)}  ${"Items".padStart(8)}  Name`;
+    `  ${sizeColHeader.padStart(8)} ${"Usage".padEnd(barWidth)} ${"Share".padStart(6)}  ${"Items".padStart(8)}  Name`;
 
   const scrollCaption =
     rows.length > visibleRows

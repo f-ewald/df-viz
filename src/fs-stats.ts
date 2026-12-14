@@ -1,6 +1,6 @@
 import { lstat, readdir, statfs } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import type { DirectoryEntry, DiskInfo, ScanProgress, ScanResult } from "./types.js";
+import type { DirectoryEntry, DiskInfo, ScanProgress, ScanResult, SizeMode } from "./types.js";
 
 export interface ScanOptions {
   signal?: AbortSignal;
@@ -8,14 +8,28 @@ export interface ScanOptions {
   progressIntervalMs?: number;
   /** Stay on the same filesystem device as the target directory (like `du -x`). */
   oneFileSystem?: boolean;
+  /** Size mode reported in live scan progress telemetry (`actual` by default). */
+  sizeMode?: SizeMode;
   /** Maximum number of subdirectory ScanResults to retain in `result.subtrees`. */
   maxCachedSubtrees?: number;
 }
 
 const DF_LINE_RE = /^(.*?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+(.+)$/;
+const BLOCK_SIZE_BYTES = 512;
 const MAX_CONCURRENT_DIRS = 24;
 const YIELD_EVERY_OPS = 80;
 const DEFAULT_MAX_CACHED_SUBTREES = 10_000;
+
+/**
+ * Compute actual allocated disk bytes from `lstat` metadata (`st_blocks * 512`),
+ * falling back to logical `st_size` when block counts are unavailable.
+ */
+export function getAllocatedBytes(stats: { size: number; blocks?: number }): number {
+  if (typeof stats.blocks === "number" && Number.isFinite(stats.blocks) && stats.blocks >= 0) {
+    return stats.blocks * BLOCK_SIZE_BYTES;
+  }
+  return stats.size;
+}
 
 /**
  * Parse POSIX `df -kP` stdout into structured filesystem usage metrics.
@@ -108,6 +122,7 @@ interface SharedScanState {
   lastReportAt: number;
   progressIntervalMs: number;
   rootDev: number | null;
+  sizeMode: SizeMode;
   signal?: AbortSignal;
   onProgress?: (progress: ScanProgress) => void;
 }
@@ -119,6 +134,7 @@ interface MutableDirNode {
   directFiles: DirectoryEntry[];
   directErrors: number;
   totalSize: number;
+  totalLogicalSize: number;
   totalItems: number;
   totalErrors: number;
 }
@@ -191,6 +207,7 @@ export async function scanDirectory(
     lastReportAt: 0,
     progressIntervalMs: options.progressIntervalMs ?? 45,
     rootDev,
+    sizeMode: options.sizeMode ?? "actual",
     signal: options.signal,
     onProgress: options.onProgress,
   };
@@ -211,6 +228,7 @@ export async function scanDirectory(
         directFiles: [],
         directErrors: 0,
         totalSize: 0,
+        totalLogicalSize: 0,
         totalItems: 0,
         totalErrors: 0,
       };
@@ -275,21 +293,24 @@ export async function scanDirectory(
         const stats = await lstat(fullPath);
         state.progress.scannedEntries++;
 
-        let countedSize = stats.size;
+        let actualSize = getAllocatedBytes(stats);
+        let logicalSize = stats.size;
         if (stats.nlink > 1) {
           const inodeKey = `${stats.dev}:${stats.ino}`;
           if (state.seenHardLinks.has(inodeKey)) {
-            countedSize = 0;
+            actualSize = 0;
+            logicalSize = 0;
           } else {
             state.seenHardLinks.add(inodeKey);
           }
         }
 
-        state.progress.totalBytes += countedSize;
+        state.progress.totalBytes += state.sizeMode === "logical" ? logicalSize : actualSize;
         node.directFiles.push({
           name: dirent.name,
           path: fullPath,
-          size: countedSize,
+          size: actualSize,
+          logicalSize,
           isDirectory: false,
           itemCount: 1,
           errorCount: 0,
@@ -301,6 +322,7 @@ export async function scanDirectory(
           name: dirent.name,
           path: fullPath,
           size: 0,
+          logicalSize: 0,
           isDirectory: false,
           itemCount: 0,
           errorCount: 1,
@@ -365,6 +387,7 @@ export async function scanDirectory(
         name: child.name,
         path: child.path,
         size: child.totalSize,
+        logicalSize: child.totalLogicalSize,
         isDirectory: true,
         itemCount: child.totalItems,
         errorCount: child.totalErrors,
@@ -374,15 +397,18 @@ export async function scanDirectory(
     sortBySizeDesc(entries);
 
     let totalSize = 0;
+    let totalLogicalSize = 0;
     let totalItems = 0;
     let totalErrors = node.directErrors;
     for (const entry of entries) {
       totalSize += entry.size;
+      totalLogicalSize += entry.logicalSize ?? entry.size;
       totalItems += entry.isDirectory ? entry.itemCount + 1 : entry.itemCount;
       totalErrors += entry.errorCount;
     }
 
     node.totalSize = totalSize;
+    node.totalLogicalSize = totalLogicalSize;
     node.totalItems = totalItems;
     node.totalErrors = totalErrors;
 
@@ -391,6 +417,7 @@ export async function scanDirectory(
         path: dirPath,
         entries,
         totalSize,
+        totalLogicalSize,
         totalItems,
         errorCount: totalErrors,
         durationMs,

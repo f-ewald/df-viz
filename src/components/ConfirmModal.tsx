@@ -1,10 +1,12 @@
 import { TextAttributes } from "@opentui/core";
+import { getEntrySize } from "../entries.js";
 import { formatBytes, truncateMiddle } from "../format.js";
 import { UI_COLORS } from "../theme.js";
-import type { DirectoryEntry } from "../types.js";
+import type { DirectoryEntry, SizeMode } from "../types.js";
 
 export interface ConfirmModalProps {
   target: DirectoryEntry;
+  sizeMode?: SizeMode;
   busy: boolean;
   width: number;
   height: number;
@@ -13,13 +15,20 @@ export interface ConfirmModalProps {
 /**
  * Render a centered confirmation dialog before moving an entry to Trash.
  */
-export function ConfirmModal({ target, busy, width, height }: ConfirmModalProps) {
+export function ConfirmModal({
+  target,
+  sizeMode = "actual",
+  busy,
+  width,
+  height,
+}: ConfirmModalProps) {
   const cardWidth = Math.max(36, Math.min(64, width - 6));
   const innerWidth = Math.max(24, cardWidth - 6);
   const pathDisplay = truncateMiddle(target.path, innerWidth);
+  const displaySize = getEntrySize(target, sizeMode);
   const details = target.isDirectory
-    ? `Folder (${target.itemCount} items)  |  ${formatBytes(target.size)}`
-    : `File  |  ${formatBytes(target.size)}`;
+    ? `Folder (${target.itemCount} items)  |  ${formatBytes(displaySize)}`
+    : `File  |  ${formatBytes(displaySize)}`;
 
   return (
     <box

@@ -5,7 +5,7 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 import { App } from "./app.js";
-import type { ViewMode } from "./types.js";
+import type { SizeMode, ViewMode } from "./types.js";
 
 const VERSION = pkg.version;
 
@@ -17,6 +17,9 @@ Usage:
 Options:
   -t, --treemap          Start in treemap view (default)
   -l, --list             Start in list-by-size view
+  -a, --apparent-size    Show logical (apparent) file size instead of actual disk usage
+      --logical          Alias for --apparent-size
+      --actual           Show actual disk usage (default)
   -x, --one-file-system  Stay on the same filesystem (skip other mounts)
   -h, --help             Show this help message
   -v, --version          Show version
@@ -28,6 +31,7 @@ Controls:
   Tab / v / 1 / 2        Switch between Treemap and List views
   /                      Filter entries by name (Esc to clear)
   s                      Cycle sort mode (size / name / items)
+  a                      Toggle size mode (actual disk usage / logical size)
   .                      Toggle hidden files (dotfiles)
   y                      Copy selected path to clipboard
   o                      Open/reveal selected item in file manager
@@ -40,6 +44,7 @@ Controls:
 interface ParsedArgs {
   targetPath: string;
   initialView: ViewMode;
+  initialSizeMode: SizeMode;
   oneFileSystem: boolean;
   showHelp: boolean;
   showVersion: boolean;
@@ -51,6 +56,7 @@ interface ParsedArgs {
 export function parseCliArgs(argv: string[]): ParsedArgs {
   let targetPath = process.cwd();
   let initialView: ViewMode = "treemap";
+  let initialSizeMode: SizeMode = "actual";
   let oneFileSystem = false;
   let showHelp = false;
   let showVersion = false;
@@ -64,6 +70,10 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       initialView = "list";
     } else if (arg === "-t" || arg === "--treemap") {
       initialView = "treemap";
+    } else if (arg === "-a" || arg === "--apparent-size" || arg === "--logical") {
+      initialSizeMode = "logical";
+    } else if (arg === "--actual") {
+      initialSizeMode = "actual";
     } else if (arg === "-x" || arg === "--one-file-system") {
       oneFileSystem = true;
     } else if (!arg.startsWith("-")) {
@@ -73,7 +83,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
     }
   }
 
-  return { targetPath, initialView, oneFileSystem, showHelp, showVersion };
+  return { targetPath, initialView, initialSizeMode, oneFileSystem, showHelp, showVersion };
 }
 
 async function main(): Promise<void> {
@@ -124,6 +134,7 @@ async function main(): Promise<void> {
     <App
       initialPath={parsed.targetPath}
       initialView={parsed.initialView}
+      initialSizeMode={parsed.initialSizeMode}
       oneFileSystem={parsed.oneFileSystem}
       minLoadingMs={280}
       onQuit={() => {

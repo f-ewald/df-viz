@@ -8,7 +8,13 @@ import { ConfirmModal } from "./components/ConfirmModal.js";
 import { DiskHeader } from "./components/DiskHeader.js";
 import { ListView, type ListRowItem } from "./components/ListView.js";
 import { TreemapView } from "./components/TreemapView.js";
-import { filterAndSortEntries, nextSortField, removeEntryFromCache } from "./entries.js";
+import {
+  filterAndSortEntries,
+  getEntrySize,
+  getScanTotalSize,
+  nextSortField,
+  removeEntryFromCache,
+} from "./entries.js";
 import { formatBytes, formatPercent, truncateEnd } from "./format.js";
 import { getDiskInfo, scanDirectory, type ScanOptions } from "./fs-stats.js";
 import { UI_COLORS } from "./theme.js";
@@ -19,6 +25,7 @@ import type {
   DiskInfo,
   ScanProgress,
   ScanResult,
+  SizeMode,
   SortField,
   ViewMode,
 } from "./types.js";
@@ -26,6 +33,7 @@ import type {
 export interface AppProps {
   initialPath: string;
   initialView?: ViewMode;
+  initialSizeMode?: SizeMode;
   oneFileSystem?: boolean;
   minLoadingMs?: number;
   scanDir?: (path: string, options?: ScanOptions) => Promise<ScanResult>;
@@ -78,6 +86,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export function App({
   initialPath,
   initialView = "treemap",
+  initialSizeMode = "actual",
   oneFileSystem = false,
   minLoadingMs = 0,
   scanDir = scanDirectory,
@@ -92,6 +101,7 @@ export function App({
 
   const [currentPath, setCurrentPath] = useState(() => resolve(initialPath));
   const [viewMode, setViewMode] = useState<ViewMode>(initialView);
+  const [sizeMode, setSizeMode] = useState<SizeMode>(initialSizeMode);
   const [sortBy, setSortBy] = useState<SortField>("size");
   const [showHidden, setShowHidden] = useState(true);
   const [filterQuery, setFilterQuery] = useState("");
@@ -137,26 +147,28 @@ export function App({
   const contentWidth = Math.max(20, width);
   const contentSizeRef = useRef({ width: contentWidth, height: contentHeight });
   contentSizeRef.current = { width: contentWidth, height: contentHeight };
+  const sizeModeRef = useRef<SizeMode>(sizeMode);
+  sizeModeRef.current = sizeMode;
 
   const rawEntries = scanResult?.entries ?? [];
-  const totalSize = scanResult?.totalSize ?? 0;
+  const totalSize = getScanTotalSize(scanResult, sizeMode);
 
   const entries = useMemo(
-    () => filterAndSortEntries(rawEntries, { filterQuery, showHidden, sortBy }),
-    [rawEntries, filterQuery, showHidden, sortBy],
+    () => filterAndSortEntries(rawEntries, { filterQuery, showHidden, sortBy, sizeMode }),
+    [rawEntries, filterQuery, showHidden, sortBy, sizeMode],
   );
 
   const treemapEntries = useMemo(
     () =>
       sortBy === "size"
         ? entries
-        : filterAndSortEntries(rawEntries, { filterQuery, showHidden, sortBy: "size" }),
-    [entries, rawEntries, filterQuery, showHidden, sortBy],
+        : filterAndSortEntries(rawEntries, { filterQuery, showHidden, sortBy: "size", sizeMode }),
+    [entries, rawEntries, filterQuery, showHidden, sortBy, sizeMode],
   );
 
   const treemapRects = useMemo(
-    () => computeTreemapLayout(treemapEntries, contentWidth, contentHeight),
-    [treemapEntries, contentWidth, contentHeight],
+    () => computeTreemapLayout(treemapEntries, contentWidth, contentHeight, sizeMode),
+    [treemapEntries, contentWidth, contentHeight, sizeMode],
   );
 
   const listRows = useMemo<ListRowItem[]>(() => {
@@ -175,7 +187,7 @@ export function App({
       rows.push({
         kind: "entry",
         label: entry.name,
-        size: entry.size,
+        size: getEntrySize(entry, sizeMode),
         itemCount: entry.itemCount,
         isDirectory: entry.isDirectory,
         path: entry.path,
@@ -183,7 +195,7 @@ export function App({
       });
     }
     return rows;
-  }, [entries, hasParent, parentPath]);
+  }, [entries, hasParent, parentPath, sizeMode]);
 
   useEffect(() => {
     if (treemapRects.length === 0) {
@@ -228,11 +240,13 @@ export function App({
 
     const cachedScan = scanCacheRef.current.get(currentPath);
     if (cachedScan) {
+      const activeSizeMode = sizeModeRef.current;
       const prevPath = previousPathRef.current;
       const visibleCached = filterAndSortEntries(cachedScan.entries, {
         filterQuery: "",
         showHidden,
         sortBy,
+        sizeMode: activeSizeMode,
       });
       const prevEntryIndex = prevPath
         ? visibleCached.findIndex((entry) => entry.path === prevPath)
@@ -252,11 +266,13 @@ export function App({
               filterQuery: "",
               showHidden,
               sortBy: "size",
+              sizeMode: activeSizeMode,
             });
       const nextTreemapRects = computeTreemapLayout(
         treemapCached,
         contentSizeRef.current.width,
         contentSizeRef.current.height,
+        activeSizeMode,
       );
       const prevTileIndex = prevPath
         ? nextTreemapRects.findIndex((rect) => rect.item.path === prevPath)
@@ -284,6 +300,7 @@ export function App({
     scanDir(currentPath, {
       signal: controller.signal,
       oneFileSystem,
+      sizeMode: sizeModeRef.current,
       onProgress: (nextProgress) => {
         if (!disposed && !controller.signal.aborted) {
           setProgress(nextProgress);
@@ -309,6 +326,7 @@ export function App({
               path: result.path,
               entries: result.entries,
               totalSize: result.totalSize,
+              totalLogicalSize: result.totalLogicalSize,
               totalItems: result.totalItems,
               errorCount: result.errorCount,
               durationMs: result.durationMs,
@@ -536,6 +554,16 @@ export function App({
       });
       return;
     }
+    if (key.name === "a") {
+      setSizeMode((prev) => {
+        const next: SizeMode = prev === "actual" ? "logical" : "actual";
+        setStatusMessage(
+          next === "actual" ? "Showing actual disk usage" : "Showing logical (apparent) size",
+        );
+        return next;
+      });
+      return;
+    }
     if (key.name === "." || key.sequence === ".") {
       setShowHidden((prev) => {
         const next = !prev;
@@ -682,17 +710,34 @@ export function App({
       return `Error: ${error}`;
     }
 
+    const formatSizeDetail = (entry: DirectoryEntry | undefined, displayedSize: number): string => {
+      const pct = formatPercent(displayedSize, totalSize);
+      if (!entry) {
+        return `${formatBytes(displayedSize)} (${pct})`;
+      }
+      const otherMode: SizeMode = sizeMode === "actual" ? "logical" : "actual";
+      const otherSize = getEntrySize(entry, otherMode);
+      if (otherSize === displayedSize) {
+        return `${formatBytes(displayedSize)} (${pct})`;
+      }
+      const otherLabel = otherMode === "logical" ? "logical" : "disk";
+      return `${formatBytes(displayedSize)} (${pct}, ${otherLabel}: ${formatBytes(otherSize)})`;
+    };
+
     if (viewMode === "treemap") {
       const rect = treemapRects[treemapIndex];
       if (!rect) {
         return "Empty directory";
       }
+      const matchedEntry = rect.item.isOther
+        ? undefined
+        : rawEntries.find((entry) => entry.path === rect.item.path);
       const kindLabel = rect.item.isOther
         ? `${rect.item.otherCount} smaller items (Enter for list)`
         : rect.item.isDirectory
           ? `dir, ${rect.item.itemCount} items (Enter to open)`
           : "file";
-      return `Selected: ${rect.item.name}${rect.item.isDirectory ? "/" : ""}  |  ${formatBytes(rect.item.size)} (${formatPercent(rect.item.size, totalSize)})  |  ${kindLabel}`;
+      return `Selected: ${rect.item.name}${rect.item.isDirectory ? "/" : ""}  |  ${formatSizeDetail(matchedEntry, rect.item.size)}  |  ${kindLabel}`;
     }
 
     const row = listRows[listIndex];
@@ -703,13 +748,15 @@ export function App({
       return `Selected: ../  |  Go up to ${parentPath}`;
     }
     const kindLabel = row.isDirectory ? `dir, ${row.itemCount} items (Enter to open)` : "file";
-    return `Selected: ${row.label}${row.isDirectory ? "/" : ""}  |  ${formatBytes(row.size)} (${formatPercent(row.size, totalSize)})  |  ${kindLabel}`;
+    return `Selected: ${row.label}${row.isDirectory ? "/" : ""}  |  ${formatSizeDetail(row.entry, row.size)}  |  ${kindLabel}`;
   }, [
     loading,
     currentPath,
     statusMessage,
     error,
     viewMode,
+    sizeMode,
+    rawEntries,
     treemapRects,
     treemapIndex,
     listRows,
@@ -737,6 +784,7 @@ export function App({
         folderSize={totalSize}
         itemCount={entries.length}
         viewMode={viewMode}
+        sizeMode={sizeMode}
         sortBy={sortBy}
         showHidden={showHidden}
         oneFileSystem={oneFileSystem}
@@ -779,6 +827,7 @@ export function App({
           rows={listRows}
           selectedIndex={listIndex}
           totalSize={totalSize}
+          sizeMode={sizeMode}
           width={contentWidth}
           height={contentHeight}
           onSelectIndex={setListIndex}
@@ -786,7 +835,13 @@ export function App({
       )}
 
       {pendingTrash ? (
-        <ConfirmModal target={pendingTrash} busy={trashBusy} width={width} height={height} />
+        <ConfirmModal
+          target={pendingTrash}
+          sizeMode={sizeMode}
+          busy={trashBusy}
+          width={width}
+          height={height}
+        />
       ) : null}
 
       <box
@@ -812,7 +867,7 @@ export function App({
           {truncateEnd(
             loading
               ? "Esc Cancel  |  q Quit"
-              : "Arrows Move | Enter Open | Bksp Up | Tab View | / Filter | s Sort | . Hidden | y Copy | o Open | d Trash | r | q",
+              : "Arrows Move | Enter Open | Bksp Up | Tab View | / Filter | s Sort | a Size | . Hidden | y Copy | o Open | d Trash | r | q",
             Math.max(10, width - 2),
           )}
         </text>
